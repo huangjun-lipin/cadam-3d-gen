@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CADAM 3D Viewer</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:100%;height:100%;overflow:hidden;background:#3b3b3b;font-family:ui-sans-serif,system-ui,-apple-system,sans-serif}
+#canvas{width:100%;height:100%;display:block}
+#drop-overlay{position:fixed;inset:0;background:rgba(0,0,0,.7);display:none;align-items:center;justify-content:center;z-index:100;color:#fff;font-size:24px;pointer-events:none}
+#drop-overlay.active{display:flex}
+#info{position:fixed;top:12px;left:12px;color:#ccc;font-size:12px;background:rgba(0,0,0,.5);padding:8px 12px;border-radius:6px;pointer-events:none;z-index:10;max-width:400px;line-height:1.5}
+#info.hidden{display:none}
+#controls{position:fixed;bottom:12px;left:50%;transform:translateX(-50%);display:flex;gap:8px;z-index:10}
+#controls button{background:rgba(0,0,0,.6);color:#fff;border:1px solid rgba(255,255,255,.2);padding:6px 14px;border-radius:6px;cursor:pointer;font-size:12px;backdrop-filter:blur(8px)}
+#controls button:hover{background:rgba(255,255,255,.15)}
+#controls button.active{background:rgba(66,133,244,.7);border-color:rgba(66,133,244,.9)}
+#file-input{display:none}
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<div id="drop-overlay">Drop STL / GLB / OFF file here</div>
+<div id="info"></div>
+<div id="controls">
+  <button id="btn-open">Open File</button>
+  <button id="btn-download" disabled>Download</button>
+  <button id="btn-ortho" class="active">Ortho</button>
+  <button id="btn-persp">Perspective</button>
+  <button id="btn-reset">Reset View</button>
+</div>
+<input type="file" id="file-input" accept=".stl,.glb,.gltf,.off">
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "../viewer/three.module.min.js",
+    "three/addons/controls/OrbitControls.js": "../viewer/OrbitControls.js",
+    "three/addons/loaders/GLTFLoader.js": "../viewer/GLTFLoader.js",
+    "three/addons/loaders/STLLoader.js": "../viewer/STLLoader.js",
+    "three/addons/loaders/RGBELoader.js": "../viewer/RGBELoader.js",
+    "three/addons/utils/BufferGeometryUtils.js": "../viewer/BufferGeometryUtils.js"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { STLLoader } from 'three/addons/loaders/STLLoader.js';
+import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
+
+// ── OFF Parser (preserves per-face colors from OpenSCAD) ──
+function parseColoredOff(text) {
+  const lines = text.split('\n').map(l => l.trim()).filter(l => l.length > 0 && !l.startsWith('#'));
+  if (!lines.length) throw new Error('Empty OFF file');
+  let cursor = 0;
+  if (/^OFF(\s|$)/.test(lines[0])) {
+    cursor = lines[0].substring(3).trim() ? 1 : 2;
+  } else throw new Error('Missing OFF header');
+  const [nv, nf] = lines[cursor - 1].split(/\s+/).map(Number);
+  if (!Number.isFinite(nv) || !Number.isFinite(nf)) throw new Error('Invalid OFF counts');
+  const verts = [];
+  for (let i = 0; i < nv; i++) {
+    const p = lines[cursor + i].split(/\s+/).map(Number);
+    verts.push([p[0], p[1], p[2]]);
+  }
+  cursor += nv;
+  const faces = [];
+  for (let i = 0; i < nf; i++) {
+    const p = lines[cursor + i].split(/\s+/).map(Number);
+    const n = p[0], idx = p.slice(1, n + 1), trail = p.slice(n + 1);
+    let color = null;
+    if (trail.length >= 4) color = [trail[0]/255, trail[1]/255, trail[2]/255, trail[3]/255];
+    else if (trail.length >= 3) color = [trail[0]/255, trail[1]/255, trail[2]/255, 1];
+    if (idx.length !== n || idx.some(v => !Number.isInteger(v) || v < 0 || v >= nv)) continue;
+    if (n === 3) faces.push({ idx, color });
+    else for (let j = 1; j < n - 1; j++) faces.push({ idx: [idx[0], idx[j], idx[j+1]], color });
+  }
+  return { verts, faces };
+}
+
+// ── Scene Setup ──
+const canvas = document.getElementById('canvas');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false });
+renderer.setPixelRatio(window.devicePixelRatio);
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x3b3b3b);
+
+let camera = new THREE.OrthographicCamera(-100, 100, 100, -100, 0.1, 2000);
+camera.position.set(-150, 150, 150);
+camera.lookAt(0, 0, 0);
+
+const controls = new OrbitControls(camera, canvas);
+controls.enableDamping = true;
+controls.dampingFactor = 0.05;
+
+// Lighting
+const ambient = new THREE.AmbientLight(0xffffff, 0.8);
+scene.add(ambient);
+const dir1 = new THREE.DirectionalLight(0xffffff, 1.2);
+dir1.position.set(5, 5, 5);
+scene.add(dir1);
+const dir2 = new THREE.DirectionalLight(0xffffff, 0.2);
+dir2.position.set(-5, 5, 5);
+scene.add(dir2);
+const dir3 = new THREE.DirectionalLight(0xffffff, 0.2);
+dir3.position.set(-5, -5, -5);
+scene.add(dir3);
+
+// Try loading HDR environment
+const hdrUrl = new URL('../viewer/city.hdr', import.meta.url).href;
+new RGBELoader().load(hdrUrl, (texture) => {
+  texture.mapping = THREE.EquirectangularReflectionMapping;
+  scene.environment = texture;
+}, undefined, () => { /* HDR load failed, skip */ });
+
+// ── Model Management ──
+let currentMesh = null;
+let currentFileData = null; // Store file data for download
+let currentFileName = ''; // Store filename for download
+
+function clearMesh() {
+  if (currentMesh) {
+    scene.remove(currentMesh);
+    currentMesh.traverse(c => {
+      if (c.geometry) c.geometry.dispose();
+      if (c.material) {
+        if (Array.isArray(c.material)) c.material.forEach(m => m.dispose());
+        else c.material.dispose();
+      }
+    });
+    currentMesh = null;
+  }
+}
+
+function centerAndFit(object) {
+  const box = new THREE.Box3().setFromObject(object);
+  const center = box.getCenter(new THREE.Vector3());
+  const size = box.getSize(new THREE.Vector3());
+  object.position.sub(center);
+  const maxDim = Math.max(size.x, size.y, size.z);
+  const dist = maxDim * 2.5;
+  camera.position.set(-dist, dist * 0.7, dist);
+  camera.lookAt(0, 0, 0);
+  controls.target.set(0, 0, 0);
+  controls.update();
+  if (camera.isOrthographicCamera) {
+    const s = maxDim * 1.2;
+    camera.left = -s; camera.right = s;
+    camera.top = s; camera.bottom = -s;
+    camera.near = 0.1; camera.far = dist * 10;
+    camera.updateProjectionMatrix();
+  }
+}
+
+function loadSTL(buffer, filename) {
+  clearMesh();
+  currentFileData = buffer;
+  currentFileName = filename || 'model.stl';
+  const geom = new STLLoader().parse(buffer);
+  geom.computeVertexNormals();
+  const mat = new THREE.MeshStandardMaterial({ color: 0x888888, metalness: 0.3, roughness: 0.5 });
+  currentMesh = new THREE.Mesh(geom, mat);
+  currentMesh.rotation.x = -Math.PI / 2;
+  scene.add(currentMesh);
+  centerAndFit(currentMesh);
+  showInfo('STL loaded');
+  document.getElementById('btn-download').disabled = false;
+}
+
+function loadGLB(buffer, filename) {
+  clearMesh();
+  currentFileData = buffer;
+  currentFileName = filename || 'model.glb';
+  const loader = new GLTFLoader();
+  loader.parse(buffer, '', (gltf) => {
+    currentMesh = gltf.scene;
+    currentMesh.rotation.x = -Math.PI / 2;
+    scene.add(currentMesh);
+    centerAndFit(currentMesh);
+    showInfo('GLB loaded');
+    document.getElementById('btn-download').disabled = false;
+  }, (err) => showInfo('GLB load error: ' + err.message));
+}
+
+function loadOFF(text, filename) {
+  clearMesh();
+  currentFileData = new TextEncoder().encode(text);
+  currentFileName = filename || 'model.off';
+  const { verts, faces } = parseColoredOff(text);
+  const geom = new THREE.BufferGeometry();
+  const posArr = [];
+  const colArr = [];
+  let hasColor = false;
+  for (const f of faces) {
+    for (const vi of f.idx) {
+      posArr.push(...verts[vi]);
+      if (f.color) { hasColor = true; colArr.push(...f.color); }
+      else colArr.push(0.5, 0.5, 0.5, 1);
+    }
+  }
+  geom.setAttribute('position', new THREE.Float32BufferAttribute(posArr, 3));
+  if (hasColor) geom.setAttribute('color', new THREE.Float32BufferAttribute(colArr, 4));
+  geom.computeVertexNormals();
+  const mat = new THREE.MeshStandardMaterial({
+    vertexColors: hasColor,
+    color: hasColor ? 0xffffff : 0x888888,
+    metalness: 0.3, roughness: 0.5,
+  });
+  currentMesh = new THREE.Mesh(geom, mat);
+  currentMesh.rotation.x = -Math.PI / 2;
+  scene.add(currentMesh);
+  centerAndFit(currentMesh);
+  showInfo(`OFF loaded (${faces.length} faces, ${hasColor ? 'colored' : 'mono'})`);
+  document.getElementById('btn-download').disabled = false;
+}
+
+// ── File Loading ──
+function loadFile(file) {
+  const name = file.name.toLowerCase();
+  if (name.endsWith('.stl')) {
+    file.arrayBuffer().then(buf => loadSTL(buf, file.name));
+  } else if (name.endsWith('.glb') || name.endsWith('.gltf')) {
+    file.arrayBuffer().then(buf => loadGLB(buf, file.name));
+  } else if (name.endsWith('.off')) {
+    file.text().then(text => loadOFF(text, file.name));
+  } else {
+    showInfo('Unsupported format: ' + name);
+  }
+}
+
+function loadFromUrl(url) {
+  const name = url.split('/').pop().split('?')[0].toLowerCase();
+  fetch(url).then(r => {
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    if (name.endsWith('.stl')) return r.arrayBuffer().then(buf => loadSTL(buf, name));
+    if (name.endsWith('.glb') || name.endsWith('.gltf')) return r.arrayBuffer().then(buf => loadGLB(buf, name));
+    if (name.endsWith('.off')) return r.text().then(text => loadOFF(text, name));
+    showInfo('Unsupported format: ' + name);
+  }).catch(e => showInfo('Load error: ' + e.message));
+}
+
+// ── UI ──
+const infoEl = document.getElementById('info');
+let infoTimeout;
+function showInfo(msg) {
+  infoEl.textContent = msg;
+  infoEl.classList.remove('hidden');
+  clearTimeout(infoTimeout);
+  infoTimeout = setTimeout(() => infoEl.classList.add('hidden'), 4000);
+}
+
+// Camera toggle
+const btnOrtho = document.getElementById('btn-ortho');
+const btnPersp = document.getElementById('btn-persp');
+function switchCamera(ortho) {
+  const pos = camera.position.clone();
+  const target = controls.target.clone();
+  controls.dispose();
+  if (ortho) {
+    camera = new THREE.OrthographicCamera(-100, 100, 100, -100, 0.1, 2000);
+    btnOrtho.classList.add('active');
+    btnPersp.classList.remove('active');
+  } else {
+    camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 2000);
+    btnPersp.classList.add('active');
+    btnOrtho.classList.remove('active');
+  }
+  camera.position.copy(pos);
+  camera.lookAt(target);
+  const newControls = new OrbitControls(camera, canvas);
+  newControls.enableDamping = true;
+  newControls.dampingFactor = 0.05;
+  newControls.target.copy(target);
+  Object.assign(controls, newControls);
+  // Reassign controls reference
+  controls.copy && controls.copy(newControls);
+  if (currentMesh) centerAndFit(currentMesh);
+}
+
+btnOrtho.onclick = () => switchCamera(true);
+btnPersp.onclick = () => switchCamera(false);
+document.getElementById('btn-reset').onclick = () => { if (currentMesh) centerAndFit(currentMesh); };
+
+// File open
+const fileInput = document.getElementById('file-input');
+document.getElementById('btn-open').onclick = () => fileInput.click();
+fileInput.onchange = (e) => { if (e.target.files[0]) loadFile(e.target.files[0]); };
+
+// Download button
+document.getElementById('btn-download').onclick = () => {
+  if (!currentFileData || !currentFileName) {
+    showInfo('No file loaded to download');
+    return;
+  }
+  const blob = new Blob([currentFileData]);
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = currentFileName;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+  showInfo('Downloaded: ' + currentFileName);
+};
+
+// Drag & drop
+const overlay = document.getElementById('drop-overlay');
+document.addEventListener('dragover', e => { e.preventDefault(); overlay.classList.add('active'); });
+document.addEventListener('dragleave', e => { if (!e.relatedTarget) overlay.classList.remove('active'); });
+document.addEventListener('drop', e => {
+  e.preventDefault();
+  overlay.classList.remove('active');
+  if (e.dataTransfer.files[0]) loadFile(e.dataTransfer.files[0]);
+});
+
+// URL param: ?file=path/to/model.stl
+const params = new URLSearchParams(location.search);
+const fileUrl = params.get('file');
+if (fileUrl) loadFromUrl(fileUrl);
+else showInfo('Drop an STL / GLB / OFF file or click "Open File"');
+
+// Resize
+window.addEventListener('resize', () => {
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  if (camera.isPerspectiveCamera) {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+  }
+});
+
+// Render loop
+(function animate() {
+  requestAnimationFrame(animate);
+  controls.update();
+  renderer.render(scene, camera);
+})();
+</script>
+</body>
+</html>
